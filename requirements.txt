@@ -1,0 +1,5 @@
+httpx
+orjson
+websockets
+pandas
+pyarrow
