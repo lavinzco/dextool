@@ -1,4 +1,4 @@
-"""Derive v3 永续合约公开行情适配器（全走 WS JSON-RPC 绕过 REST 403）。"""
+"""Derive v3 永续合约公开行情适配器（WS JSON-RPC，已校准 method='subscribe'）。"""
 from __future__ import annotations
 
 import asyncio
@@ -26,11 +26,13 @@ def _parse_ts_ns(raw_ts: Any) -> int | None:
         return v
     if 10**11 < v < 10**15:
         return v * 1_000_000
+    if 10**8 < v < 10**11:
+        return v * 1_000_000_000
     return None
 
 
 def _parse_perp_base(inst: str) -> str | None:
-    """仅接受标准永续 '<BASE>-PERP'（跳过期权、现货及带风险域后缀的隔离副本）。"""
+    """仅接受标准永续 '<BASE>-PERP'（排除期权、现货及带风险域后缀的隔离合约）。"""
     parts = inst.strip().upper().split("-")
     if len(parts) == 2 and parts[1] == "PERP" and parts[0]:
         return parts[0]
@@ -51,19 +53,17 @@ def _parse_levels(raw_levels: Any, limit: int = 5) -> list[tuple[float, float]]:
 
 async def discover_symbols() -> dict[str, str]:
     """
-    通过 WS JSON-RPC public/get_all_live_instruments 拉取全部活跃永续。
-    返回 {normalized_base: instrument_name}，如 {'BTC': 'BTC-PERP', 'ETH': 'ETH-PERP'}。
+    通过 WS public/get_all_live_instruments 拉取全量活跃合约并筛出 *-PERP。
+    返回 {normalized_base: instrument_name}，如 {'BTC': 'BTC-PERP'}。
     """
     mapping: dict[str, str] = {}
     async with websockets.connect(WS_URL, open_timeout=10, close_timeout=5, max_size=None) as ws:
-        req = {
+        await ws.send(json.dumps({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "public/get_all_live_instruments",
             "params": {"instrument_type": "perp"},
-        }
-        await ws.send(json.dumps(req))
-
+        }))
         while True:
             raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
             msg = json.loads(raw)
@@ -71,7 +71,6 @@ async def discover_symbols() -> dict[str, str]:
                 continue
             if "error" in msg:
                 raise RuntimeError(f"Derive RPC error: {msg['error']}")
-
             for item in msg.get("result", []):
                 inst = item if isinstance(item, str) else (
                     item.get("instrument_name", "") if isinstance(item, dict) else ""
@@ -102,12 +101,11 @@ async def stream_derive_perp(
             async with websockets.connect(
                 WS_URL, ping_interval=20, ping_timeout=15, max_size=None
             ) as ws:
-                # 分批订阅防止单帧过大
                 for i in range(0, len(channels), 50):
                     await ws.send(json.dumps({
                         "jsonrpc": "2.0",
                         "id": 100 + i,
-                        "method": "public/subscribe",
+                        "method": "subscribe",  # Derive v3 订阅不带 public/ 前缀
                         "params": {"channels": channels[i : i + 50]},
                     }))
 
@@ -116,6 +114,10 @@ async def stream_derive_perp(
                         break
                     local_ts_ns = time.time_ns()
                     msg = json.loads(raw_msg)
+
+                    if "error" in msg:
+                        log.warning("[derive_perp] rpc error: %s", msg["error"])
+                        continue
                     if msg.get("method") != "subscription":
                         continue
 
@@ -126,7 +128,8 @@ async def stream_derive_perp(
                         continue
 
                     if ch.startswith("orderbook."):
-                        inst = str(data.get("instrument_name") or ch.split(".")[1]).upper()
+                        parts = ch.split(".")
+                        inst = str(data.get("instrument_name") or (parts[1] if len(parts) > 1 else "")).upper()
                         base = inst_to_base.get(inst)
                         if not base:
                             continue
