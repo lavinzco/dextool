@@ -9,8 +9,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
 DEPTH_LEVELS = 5
 FLUSH_INTERVAL = 30
 DISCOVERY_INTERVAL = 1800
@@ -135,6 +133,8 @@ async def flush_buffer(buf: deque[dict[str, Any]], prefix: str, data_dir: Path =
     final_path = data_dir / f"{prefix}_{ts}.parquet"
 
     def _write() -> None:
+        import pandas as pd
+
         pd.DataFrame(batch).to_parquet(tmp_path, index=False, engine="pyarrow")
         os.replace(tmp_path, final_path)
 

@@ -24,8 +24,10 @@ import pandas as pd
 
 NORM_SYM_SQL = (
     "regexp_replace("
-    "regexp_replace(upper(symbol), '[-_/]?PERP$', ''), "
-    "'[-_/]?(USDT|USDC|USD)$', '')"
+    "regexp_replace("
+    "regexp_replace(upper(trim(symbol)), '^.*:', ''), "
+    "'([-_/]USD\\.P|[-_/]USD[-_/]PERP|[-_/]USDT[-_/]PERP|[-_/]PERP|[-_/]USDC|[-_/]USDT|[-_/]USD)$', ''), "
+    "'\\.P$', '')"
 )
 
 TOP5_BID_USD_SQL = (

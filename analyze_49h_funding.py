@@ -40,19 +40,34 @@ HOURS_PER_YEAR = 24.0 * 365.0
 
 
 def canonical_symbol(raw: str) -> str:
-    """将各所原始标的名规范为统一基础代码（如 io:GOOGL / GOOGL-PERP -> GOOGL）。"""
-    s = str(raw).strip().upper()
-    if ":" in s:
-        s = s.split(":", 1)[1]
-    for suffix in ("-USD-PERP", "-USDT-PERP", "-PERP", "_PERP", "-USDT", "-USD"):
-        if s.endswith(suffix):
-            s = s[: -len(suffix)]
-            break
+    """将各所原始标的名规范为统一基础代码（严格对齐 recorder.normalize.norm_base，严禁剥离裸 USD）。"""
+    s = str(raw).split(":")[-1].strip().upper()
+    for suffix in (
+        "-USD.P",
+        "_USD.P",
+        "-USD-PERP",
+        "-USDT-PERP",
+        "-PERP",
+        "_PERP",
+        "-USDC",
+        "_USDC",
+        "/USDC",
+        "-USDT",
+        "_USDT",
+        "/USDT",
+        "-USD",
+        "_USD",
+        "/USD",
+    ):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            return s[: -len(suffix)]
+    if s.endswith(".P") and len(s) > 2:
+        return s[:-2]
     return s
 
 
 def detect_columns(columns: List[str]) -> Dict[str, str]:
-    """自动识别 stats_*.parquet 的核心字段名。"""
+    """自动识别 stats_*.parquet 的核心字段名（优先匹配 dextool 现行 local_ts_ns / exch 契约）。"""
     col_set = set(columns)
 
     def pick(candidates: List[str], field_name: str) -> str:
@@ -62,8 +77,8 @@ def detect_columns(columns: List[str]) -> Dict[str, str]:
         raise KeyError(f"无法识别 {field_name} 字段，当前列为: {sorted(columns)}")
 
     return {
-        "ts": pick(["ts_ms", "recv_ts_ms", "timestamp_ms", "timestamp", "ts", "time"], "timestamp"),
-        "venue": pick(["venue", "exchange", "source", "dex"], "venue"),
+        "ts": pick(["local_ts_ns", "exch_ts_ns", "ts_ms", "recv_ts_ms", "timestamp_ms", "timestamp", "ts", "time"], "timestamp"),
+        "venue": pick(["exch", "venue", "exchange", "source", "dex"], "venue"),
         "symbol": pick(["symbol", "base_symbol", "asset", "market", "coin"], "symbol"),
         "funding": pick(["current_funding_rate", "funding_rate", "funding"], "funding_rate"),
     }
@@ -144,11 +159,15 @@ def load_regime_stats(
     df = pd.concat(chunks, ignore_index=True)
     df["regime"] = regime_name
 
-    # 量纲统一：lighter 为每小时百分比数值，必须除以 100；其余四所为每小时小数
+    # 量纲统一：lighter 为每小时百分比数值必须除以 100；binance_usdm 为每 8 小时小数必须除以 8
     df["hourly_rate"] = np.where(
         df["venue"] == "lighter",
         df["raw_funding_rate"] / 100.0,
-        df["raw_funding_rate"],
+        np.where(
+            df["venue"] == "binance_usdm",
+            df["raw_funding_rate"] / 8.0,
+            df["raw_funding_rate"],
+        ),
     )
 
     # 异常值体检告警（每小时绝对值 > 5% 时提示人工核查）

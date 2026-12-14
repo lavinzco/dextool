@@ -12,6 +12,8 @@ from typing import Any, Callable
 import httpx
 import websockets
 
+from recorder.core import to_float, to_ns
+
 log = logging.getLogger(__name__)
 
 EXCH = "risex"
@@ -21,19 +23,15 @@ WAD = Decimal("1e18")
 
 
 def _parse_ts_ns(raw_ts: Any) -> int | None:
-    if raw_ts is None:
-        return None
-    try:
-        v = int(raw_ts)
-    except (TypeError, ValueError):
-        return None
-    if v > 10**16:
-        return v
-    if 10**11 < v < 10**15:
-        return v * 1_000_000
-    if 10**8 < v < 10**11:
-        return v * 1_000_000_000
-    return None
+    return to_ns(raw_ts)
+
+
+def extract_market_id(msg: dict[str, Any], data: dict[str, Any]) -> str:
+    """安全提取 market_id，确保 market_id == 0 不会被当成 falsy 跳过。"""
+    raw_mid = msg.get("market_id")
+    if raw_mid is None:
+        raw_mid = data.get("market_id")
+    return "" if raw_mid is None else str(raw_mid)
 
 
 def _wad_to_float(val: Any) -> float | None:
@@ -100,21 +98,18 @@ async def _poll_funding_loop(
                         base = id_to_base.get(mid)
                         if not base:
                             continue
-                        fr_raw = m.get("predicted_funding_rate")
-                        fr = float(fr_raw) if fr_raw not in (None, "") else None
+                        fr = to_float(m.get("predicted_funding_rate"))
                         iv_ns = m.get("funding_interval")
                         iv_h = max(1, int(iv_ns) // 3_600_000_000_000) if iv_ns else 1
                         funding_cache[mid] = (fr, iv_h)
 
-                        mp = m.get("mark_price")
-                        ip = m.get("index_price")
                         on_stats({
                             "local_ts_ns": local_ts_ns,
                             "exch_ts_ns": None,
                             "exch": EXCH,
                             "symbol": base,
-                            "mark_px": float(mp) if mp not in (None, "") else None,
-                            "index_px": float(ip) if ip not in (None, "") else None,
+                            "mark_px": to_float(m.get("mark_price")),
+                            "index_px": to_float(m.get("index_price")),
                             "current_funding_rate": fr,
                             "funding_interval_h": iv_h,
                         })
@@ -163,7 +158,7 @@ async def _ws_loop(
                         continue
 
                     if ch == "orderbook":
-                        mid = str(msg.get("market_id") or data.get("market_id") or "")
+                        mid = extract_market_id(msg, data)
                         base = id_to_base.get(mid)
                         if not base:
                             continue

@@ -5,11 +5,12 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime
 from typing import Any, Callable
 
 import httpx
 import websockets
+
+from recorder.core import to_float, to_ns
 
 log = logging.getLogger(__name__)
 
@@ -19,29 +20,8 @@ WS_URL = "wss://mds.qfex.com"
 
 
 def _parse_ts_ns(raw_ts: Any) -> int | None:
-    """兼容 ISO-8601 字符串与 epoch 数值；缺失严格返回 None。"""
-    if raw_ts is None:
-        return None
-    if isinstance(raw_ts, (int, float)):
-        v = int(raw_ts)
-        if v > 10**16:
-            return v
-        if 10**11 < v < 10**15:
-            return v * 1_000_000
-        return None
-    if isinstance(raw_ts, str):
-        try:
-            s = raw_ts.rstrip("Z")
-            if "." in s:
-                head, frac = s.split(".", 1)
-                frac_ns = int((frac + "000000000")[:9])
-                dt = datetime.fromisoformat(head + "+00:00")
-                return int(dt.timestamp()) * 1_000_000_000 + frac_ns
-            dt = datetime.fromisoformat(s + "+00:00")
-            return int(dt.timestamp()) * 1_000_000_000
-        except Exception:
-            return None
-    return None
+    """兼容 ISO-8601 字符串与 epoch 数值（s/ms/us/ns）；缺失严格返回 None。"""
+    return to_ns(raw_ts)
 
 
 def _parse_levels(raw_levels: Any, limit: int = 5) -> list[tuple[float, float]]:
@@ -101,21 +81,21 @@ async def stream_qfex(
     raw_to_base = {v.upper(): k for k, v in symbol_map.items()}
     symbols = list(symbol_map.values())
 
-    # 缓存各标的最新状态，用于合并不同频道推送的 stats 字段
-    latest_stats: dict[str, dict[str, Any]] = {
-        base: {"mark_px": None, "index_px": None, "current_funding_rate": None}
-        for base in symbol_map
-    }
-    # 缓存各标的最近一次完整单边盘口（若某帧 level2 仅含单边，避免丢失另一边）
-    last_book_sides: dict[str, dict[str, list[tuple[float, float]]]] = {
-        base: {"bid": [], "ask": []} for base in symbol_map
-    }
-
+    backoff = 1.0
     while not stop_event.is_set():
+        # 每次重连必须重置单边盘口与统计缓存，防止断线前陈旧单边与重连后首帧拼接
+        latest_stats: dict[str, dict[str, Any]] = {
+            base: {"mark_px": None, "index_px": None, "current_funding_rate": None}
+            for base in symbol_map
+        }
+        last_book_sides: dict[str, dict[str, list[tuple[float, float]]]] = {
+            base: {"bid": [], "ask": []} for base in symbol_map
+        }
         try:
             async with websockets.connect(
                 WS_URL, ping_interval=20, ping_timeout=15, max_size=None
             ) as ws:
+                backoff = 1.0
                 # 仅订已验证的 level2 / funding / market_stats（不混订 bbo，防止 5 档与 1 档闪烁）
                 await ws.send(json.dumps({
                     "type": "subscribe",
@@ -165,10 +145,11 @@ async def stream_qfex(
                     elif mtype == "funding":
                         raw_sym = str(msg.get("symbol", "")).upper()
                         base = raw_to_base.get(raw_sym)
-                        if not base or msg.get("funding_rate") is None:
+                        fr_val = to_float(msg.get("funding_rate"))
+                        if not base or fr_val is None:
                             continue
                         st = latest_stats[base]
-                        st["current_funding_rate"] = float(msg["funding_rate"])
+                        st["current_funding_rate"] = fr_val
                         on_stats({
                             "local_ts_ns": local_ts_ns,
                             "exch_ts_ns": _parse_ts_ns(msg.get("time") or msg.get("timestamp")),
@@ -183,20 +164,20 @@ async def stream_qfex(
                     elif mtype == "underlier":
                         raw_sym = str(msg.get("symbol", "")).upper()
                         base = raw_to_base.get(raw_sym)
-                        px_val = msg.get("price", msg.get("underlier_price"))
+                        px_val = to_float(msg.get("price", msg.get("underlier_price")))
                         if not base or px_val is None:
                             continue
-                        latest_stats[base]["index_px"] = float(px_val)
+                        latest_stats[base]["index_px"] = px_val
 
                     elif mtype == "market_stats":
                         for mp in msg.get("mark_prices", []):
                             raw_sym = str(mp.get("symbol", "")).upper()
                             base = raw_to_base.get(raw_sym)
-                            px_val = mp.get("price", mp.get("mark_price"))
+                            px_val = to_float(mp.get("price", mp.get("mark_price")))
                             if not base or px_val is None:
                                 continue
                             st = latest_stats[base]
-                            st["mark_px"] = float(px_val)
+                            st["mark_px"] = px_val
                             on_stats({
                                 "local_ts_ns": local_ts_ns,
                                 "exch_ts_ns": _parse_ts_ns(mp.get("time") or msg.get("time")),
@@ -209,5 +190,6 @@ async def stream_qfex(
                             })
         except Exception as exc:
             if not stop_event.is_set():
-                log.warning("[qfex] ws reconnect: %s", exc)
-                await asyncio.sleep(2.0)
+                log.warning("[qfex] ws reconnect in %.1fs: %s", backoff, exc)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)

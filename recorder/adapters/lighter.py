@@ -165,7 +165,7 @@ class LighterAdapter(BaseAdapter):
                                 last_updated_at_ns=to_ns(ob.get("last_updated_at")),
                             )
                             if row is not None:
-                                BOOK_BUFFER.append(row)
+                                self.emit_book(row)
 
                         elif channel.startswith("market_stats:"):
                             stats = msg.get("market_stats", {})
@@ -175,7 +175,7 @@ class LighterAdapter(BaseAdapter):
                             m_id = int(m_id)
                             if m_id not in active:
                                 continue
-                            STATS_BUFFER.append(
+                            self.emit_stats(
                                 make_stats_row(
                                     exch="lighter",
                                     symbol=active[m_id],
@@ -198,3 +198,4 @@ class LighterAdapter(BaseAdapter):
             finally:
                 if sync_task:
                     sync_task.cancel()
+                    await asyncio.gather(sync_task, return_exceptions=True)

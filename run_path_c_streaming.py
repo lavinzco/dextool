@@ -18,7 +18,10 @@ import csv
 import gc
 from pathlib import Path
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows 无 resource 模块
+    resource = None  # type: ignore[assignment]
 import time
 from typing import Any
 
@@ -29,13 +32,17 @@ import pandas as pd
 
 NORM_SYM_SQL = (
     "regexp_replace("
-    "regexp_replace(upper(symbol), '[-_/]?PERP$', ''), "
-    "'[-_/]?(USDT|USDC|USD)$', '')"
+    "regexp_replace("
+    "regexp_replace(upper(trim(symbol)), '^.*:', ''), "
+    "'([-_/]USD\\.P|[-_/]USD[-_/]PERP|[-_/]USDT[-_/]PERP|[-_/]PERP|[-_/]USDC|[-_/]USDT|[-_/]USD)$', ''), "
+    "'\\.P$', '')"
 )
 
 
 def rss_mb() -> float:
-    """进程峰值 RSS (MB, Linux ru_maxrss 单位为 KB)."""
+    """进程峰值 RSS (MB, Linux ru_maxrss 单位为 KB; Windows 返回 0.0)."""
+    if resource is None:
+        return 0.0
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 

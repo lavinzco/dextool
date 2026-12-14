@@ -169,10 +169,10 @@ class ArcusAdapter(BaseAdapter):
                         msg = orjson.loads(raw)
                         row = parse_arcus_book_msg(msg, active, local_ts)
                         if row is not None:
-                            BOOK_BUFFER.append(row)
+                            self.emit_book(row)
                             continue
                         for stats in parse_arcus_stats_msg(msg, active, local_ts):
-                            STATS_BUFFER.append(stats)
+                            self.emit_stats(stats)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -182,3 +182,4 @@ class ArcusAdapter(BaseAdapter):
             finally:
                 if sync_task:
                     sync_task.cancel()
+                    await asyncio.gather(sync_task, return_exceptions=True)

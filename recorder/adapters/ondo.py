@@ -157,9 +157,9 @@ class OndoAdapter(BaseAdapter):
                         local_ts = time.time_ns()
                         msg = orjson.loads(raw)
                         for row in parse_ondo_book_msg(msg, active, local_ts):
-                            BOOK_BUFFER.append(row)
+                            self.emit_book(row)
                         for stats in parse_ondo_stats_msg(msg, active, local_ts):
-                            STATS_BUFFER.append(stats)
+                            self.emit_stats(stats)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -171,3 +171,6 @@ class OndoAdapter(BaseAdapter):
                     hb_task.cancel()
                 if sync_task:
                     sync_task.cancel()
+                tasks_to_clean = [t for t in (hb_task, sync_task) if t is not None]
+                if tasks_to_clean:
+                    await asyncio.gather(*tasks_to_clean, return_exceptions=True)

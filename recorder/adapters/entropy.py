@@ -126,11 +126,11 @@ class EntropyAdapter(BaseAdapter):
                         msg = orjson.loads(raw)
                         row = parse_hl_l2_book(msg, active, local_ts)
                         if row is not None:
-                            BOOK_BUFFER.append(row)
+                            self.emit_book(row)
                             continue
                         stats = parse_hl_asset_ctx(msg, active, local_ts)
                         if stats is not None:
-                            STATS_BUFFER.append(stats)
+                            self.emit_stats(stats)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -142,3 +142,6 @@ class EntropyAdapter(BaseAdapter):
                     hb_task.cancel()
                 if sync_task:
                     sync_task.cancel()
+                tasks_to_clean = [t for t in (hb_task, sync_task) if t is not None]
+                if tasks_to_clean:
+                    await asyncio.gather(*tasks_to_clean, return_exceptions=True)
