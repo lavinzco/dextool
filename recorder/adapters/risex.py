@@ -78,6 +78,35 @@ async def discover_symbols() -> dict[str, str]:
     return mapping
 
 
+def extract_risex_funding_stats(
+    m: dict[str, Any],
+    base: str,
+    local_ts_ns: int,
+) -> tuple[dict[str, Any], float | None, int]:
+    """
+    从 RISEx /v1/markets 单条记录提取资金费率与统计字段。
+    实测 2026-12-14: predicted_funding_rate 恒为 "0"，真实每小时小数费率位于 current_funding_rate。
+    """
+    fr = to_float(m.get("current_funding_rate"))
+    if fr is None:
+        fr = to_float(m.get("predicted_funding_rate"))
+    iv_ns = m.get("funding_interval")
+    iv_h = max(1, int(iv_ns) // 3_600_000_000_000) if iv_ns else 1
+    ev = {
+        "local_ts_ns": local_ts_ns,
+        "exch_ts_ns": None,
+        "exch": EXCH,
+        "symbol": base,
+        "mark_px": to_float(m.get("mark_price")),
+        "index_px": to_float(m.get("index_price")),
+        "current_funding_rate": fr,
+        "funding_timestamp_ns": to_ns(m.get("next_funding_time")),
+        "open_interest": to_float(m.get("open_interest")),
+        "funding_interval_h": iv_h,
+    }
+    return ev, fr, iv_h
+
+
 async def _poll_funding_loop(
     id_to_base: dict[str, str],
     funding_cache: dict[str, tuple[float | None, int]],
@@ -85,7 +114,7 @@ async def _poll_funding_loop(
     stop_event: asyncio.Event,
     interval_s: float = 5.0,
 ) -> None:
-    """低频轮询 /v1/markets 获取 predicted_funding_rate 与 funding_interval。"""
+    """低频轮询 /v1/markets 获取 current_funding_rate（每小时小数）与 funding_interval。"""
     async with httpx.AsyncClient(timeout=10.0, headers={"accept": "application/json"}) as client:
         while not stop_event.is_set():
             try:
@@ -98,21 +127,9 @@ async def _poll_funding_loop(
                         base = id_to_base.get(mid)
                         if not base:
                             continue
-                        fr = to_float(m.get("predicted_funding_rate"))
-                        iv_ns = m.get("funding_interval")
-                        iv_h = max(1, int(iv_ns) // 3_600_000_000_000) if iv_ns else 1
+                        ev, fr, iv_h = extract_risex_funding_stats(m, base, local_ts_ns)
                         funding_cache[mid] = (fr, iv_h)
-
-                        on_stats({
-                            "local_ts_ns": local_ts_ns,
-                            "exch_ts_ns": None,
-                            "exch": EXCH,
-                            "symbol": base,
-                            "mark_px": to_float(m.get("mark_price")),
-                            "index_px": to_float(m.get("index_price")),
-                            "current_funding_rate": fr,
-                            "funding_interval_h": iv_h,
-                        })
+                        on_stats(ev)
             except Exception as exc:
                 log.warning("[risex] /v1/markets poll error: %s", exc)
             await asyncio.sleep(interval_s)

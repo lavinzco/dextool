@@ -21,6 +21,8 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from recorder.scoring import is_valid_price_aligned_pair
+
 
 NORM_SYM_SQL = (
     "regexp_replace("
@@ -165,7 +167,7 @@ def run_stage_b(
     txflow_filter = "" if include_txflow_div100 else "AND exch != 'txflow'"
     txflow_case = "WHEN exch = 'txflow' THEN raw_fr / 100.0" if include_txflow_div100 else ""
 
-    print(f"[Stage B] Computing 13d session-split funding carry -> {out_csv} ...", flush=True)
+    print(f"[Stage B] Computing session-split funding carry (rolling P25/Med + flip penalty + BBO 1% guard) -> {out_csv} ...", flush=True)
     con.execute(f"""
         COPY (
             WITH raw_stats AS (
@@ -174,8 +176,6 @@ def run_stage_b(
                     {NORM_SYM_SQL} AS norm_sym,
                     exch,
                     coalesce(current_funding_rate, funding_rate) AS raw_fr,
-                    CASE WHEN mark_px > 0 AND index_px > 0
-                         THEN (mark_px / index_px - 1.0) * 10000.0 END AS basis_bps,
                     open_interest
                 FROM read_parquet('{stats_glob}', union_by_name=true)
                 WHERE coalesce(current_funding_rate, funding_rate) IS NOT NULL
@@ -194,7 +194,6 @@ def run_stage_b(
                             ELSE raw_fr
                         END
                     ) AS rate_1h,
-                    avg(basis_bps) AS basis_bps,
                     avg(open_interest) AS oi
                 FROM raw_stats
                 GROUP BY 1, 2, 3
@@ -202,7 +201,7 @@ def run_stage_b(
             tagged AS (
                 SELECT
                     *,
-                    -- 2026-11-28 至 2026-12-11 为美东冬令时 (UTC-5)
+                    -- 2026-11-28 至 2026-12-13 为美东冬令时 (UTC-5)
                     CASE
                         WHEN extract(isodow FROM (hr_utc - INTERVAL 5 HOUR)) IN (6, 7) THEN 'WEEKEND'
                         WHEN extract(hour FROM (hr_utc - INTERVAL 5 HOUR)) BETWEEN 9 AND 15 THEN 'US_RTH'
@@ -217,44 +216,96 @@ def run_stage_b(
                     a.norm_sym,
                     a.exch AS short_exch,
                     b.exch AS long_exch,
-                    (a.rate_1h - b.rate_1h) AS net_rate,
-                    (a.basis_bps - b.basis_bps) AS mark_basis_diff_bps
+                    (a.rate_1h - b.rate_1h) AS net_rate
                 FROM tagged a
                 JOIN tagged b
                   ON a.hr_utc = b.hr_utc
                  AND a.norm_sym = b.norm_sym
                  AND a.exch != b.exch
             ),
+            pairs_seq AS (
+                SELECT
+                    *,
+                    row_number() OVER (PARTITION BY norm_sym, short_exch, long_exch ORDER BY hr_utc DESC) AS rn_desc,
+                    lag(net_rate) OVER (PARTITION BY norm_sym, short_exch, long_exch ORDER BY hr_utc ASC) AS prev_net_rate
+                FROM pairs
+            ),
             book_cost AS (
-                SELECT norm_sym, exch, spread_p50_bps, top1_min_usd_p50, top5_min_usd_p50, px_dev_pct
+                SELECT norm_sym, exch, mid_p50, spread_p50_bps, top1_min_usd_p50, top5_min_usd_p50, px_dev_pct
                 FROM read_csv_auto('{profile_csv}')
+                WHERE mid_p50 > 0
+            ),
+            agg_pairs AS (
+                SELECT
+                    p.norm_sym,
+                    p.short_exch,
+                    p.long_exch,
+                    count(*) AS overlap_hrs,
+                    avg(p.net_rate) * 24 * 365 * 100 AS all_apr_pct,
+                    median(p.net_rate) * 24 * 365 * 100 AS med_apr_pct,
+                    quantile_cont(p.net_rate, 0.25) FILTER (WHERE p.rn_desc <= 6) * 24 * 365 * 100 AS roll_6h_p25_apr_pct,
+                    quantile_cont(p.net_rate, 0.25) FILTER (WHERE p.rn_desc <= 12) * 24 * 365 * 100 AS roll_12h_p25_apr_pct,
+                    median(p.net_rate) FILTER (WHERE p.rn_desc <= 12) * 24 * 365 * 100 AS roll_12h_med_apr_pct,
+                    sum(CASE WHEN p.rn_desc <= 12 AND p.prev_net_rate IS NOT NULL AND (p.net_rate * p.prev_net_rate) < 0 THEN 1 ELSE 0 END) AS flip_count_12h,
+                    sum(CASE WHEN p.prev_net_rate IS NOT NULL AND (p.net_rate * p.prev_net_rate) < 0 THEN 1 ELSE 0 END) AS flip_count_all,
+                    avg(p.net_rate) FILTER (WHERE p.session = 'US_RTH') * 24 * 365 * 100 AS rth_apr_pct,
+                    avg(p.net_rate) FILTER (WHERE p.session = 'US_EXT') * 24 * 365 * 100 AS ext_apr_pct,
+                    avg(p.net_rate) FILTER (WHERE p.session = 'WEEKEND') * 24 * 365 * 100 AS wkd_apr_pct,
+                    avg(CASE WHEN p.net_rate > 0 THEN 1.0 ELSE 0.0 END) * 100 AS pos_hr_pct,
+                    quantile_cont(p.net_rate, 0.10) * 24 * 365 * 100 AS p10_apr_pct,
+                    sum(p.net_rate) * 10000.0 AS cum_bps,
+                    -- 严禁用 mark-index 替代基差：直接取双边实时盘口 bid1/ask1 汇总出的 mid_p50 与 spread_p50_bps
+                    (bs.mid_p50 / bl.mid_p50 - 1.0) * 10000.0 AS bbo_mid_diff_bps,
+                    (bs.spread_p50_bps + bl.spread_p50_bps) AS rt_spread_bps,
+                    least(bs.top5_min_usd_p50, bl.top5_min_usd_p50) AS bottleneck_top5_usd,
+                    (bs.spread_p50_bps + bl.spread_p50_bps + 10.0) / nullif(avg(p.net_rate) * 10000.0, 0) AS est_payback_hrs
+                FROM pairs_seq p
+                JOIN book_cost bs ON p.norm_sym = bs.norm_sym AND p.short_exch = bs.exch
+                JOIN book_cost bl ON p.norm_sym = bl.norm_sym AND p.long_exch = bl.exch
+                -- 硬性跨币种/合约乘数护栏：双边 BBO mid 偏离必须 < 1%（拦截 qfex KRW/CNH 亚洲股永续）
+                WHERE abs(bs.mid_p50 / bl.mid_p50 - 1.0) < 0.01
+                  AND abs(bl.mid_p50 / bs.mid_p50 - 1.0) < 0.01
+                GROUP BY 1, 2, 3, bs.mid_p50, bl.mid_p50, bs.spread_p50_bps, bl.spread_p50_bps, bs.top5_min_usd_p50, bl.top5_min_usd_p50
+                HAVING count(*) >= 12
+                   AND quantile_cont(p.net_rate, 0.25) FILTER (WHERE p.rn_desc <= 12) * 24 * 365 * 100 >= 10.0
+            ),
+            scored AS (
+                SELECT
+                    *,
+                    (0.6 * roll_12h_p25_apr_pct + 0.4 * roll_12h_med_apr_pct)
+                    * (CASE
+                        WHEN flip_count_12h = 0 THEN 1.0
+                        WHEN flip_count_12h <= 2 THEN 0.85
+                        ELSE greatest(0.1, 1.0 - 0.25 * flip_count_12h)
+                       END)
+                    * (CASE WHEN rt_spread_bps < 8.0 THEN 1.0 ELSE 8.0 / rt_spread_bps END) AS carry_score
+                FROM agg_pairs
             )
             SELECT
-                p.norm_sym,
-                p.short_exch,
-                p.long_exch,
-                count(*) AS overlap_hrs,
-                round(avg(p.net_rate) * 24 * 365 * 100, 2) AS all_apr_pct,
-                round(median(p.net_rate) * 24 * 365 * 100, 2) AS med_apr_pct,
-                round(avg(p.net_rate) FILTER (WHERE p.session = 'US_RTH') * 24 * 365 * 100, 2) AS rth_apr_pct,
-                round(avg(p.net_rate) FILTER (WHERE p.session = 'US_EXT') * 24 * 365 * 100, 2) AS ext_apr_pct,
-                round(avg(p.net_rate) FILTER (WHERE p.session = 'WEEKEND') * 24 * 365 * 100, 2) AS wkd_apr_pct,
-                round(avg(CASE WHEN p.net_rate > 0 THEN 1.0 ELSE 0.0 END) * 100, 1) AS pos_hr_pct,
-                round(quantile_cont(p.net_rate, 0.10) * 24 * 365 * 100, 2) AS p10_apr_pct,
-                round(sum(p.net_rate) * 10000.0, 1) AS cum_13d_bps,
-                round(avg(p.mark_basis_diff_bps), 2) AS avg_basis_diff_bps,
-                round(bs.spread_p50_bps + bl.spread_p50_bps, 2) AS rt_spread_bps,
-                round(least(bs.top5_min_usd_p50, bl.top5_min_usd_p50), 0) AS bottleneck_top5_usd,
-                round((bs.spread_p50_bps + bl.spread_p50_bps + 10.0) / nullif(avg(p.net_rate) * 24 * 10000.0, 0), 2) AS est_payback_days
-            FROM pairs p
-            LEFT JOIN book_cost bs ON p.norm_sym = bs.norm_sym AND p.short_exch = bs.exch
-            LEFT JOIN book_cost bl ON p.norm_sym = bl.norm_sym AND p.long_exch = bl.exch
-            WHERE coalesce(bs.px_dev_pct, 0) < 1.0
-              AND coalesce(bl.px_dev_pct, 0) < 1.0
-            GROUP BY 1, 2, 3, bs.spread_p50_bps, bl.spread_p50_bps, bs.top5_min_usd_p50, bl.top5_min_usd_p50
-            HAVING count(*) >= 120
-               AND avg(p.net_rate) * 24 * 365 * 100 >= 20.0
-            ORDER BY all_apr_pct DESC
+                norm_sym,
+                short_exch,
+                long_exch,
+                overlap_hrs,
+                round(carry_score, 2) AS carry_score,
+                round(roll_6h_p25_apr_pct, 2) AS roll_6h_p25_apr_pct,
+                round(roll_12h_p25_apr_pct, 2) AS roll_12h_p25_apr_pct,
+                round(roll_12h_med_apr_pct, 2) AS roll_12h_med_apr_pct,
+                flip_count_12h,
+                flip_count_all,
+                round(all_apr_pct, 2) AS all_apr_pct,
+                round(med_apr_pct, 2) AS med_apr_pct,
+                round(rth_apr_pct, 2) AS rth_apr_pct,
+                round(ext_apr_pct, 2) AS ext_apr_pct,
+                round(wkd_apr_pct, 2) AS wkd_apr_pct,
+                round(pos_hr_pct, 1) AS pos_hr_pct,
+                round(p10_apr_pct, 2) AS p10_apr_pct,
+                round(cum_bps, 1) AS cum_bps,
+                round(bbo_mid_diff_bps, 2) AS bbo_mid_diff_bps,
+                round(rt_spread_bps, 2) AS rt_spread_bps,
+                round(bottleneck_top5_usd, 0) AS bottleneck_top5_usd,
+                round(est_payback_hrs, 1) AS est_payback_hrs
+            FROM scored
+            ORDER BY carry_score DESC
             LIMIT 100
         ) TO '{out_csv}' (HEADER, DELIMITER ',');
     """)
@@ -512,6 +563,8 @@ def run_stage_a(
         for _, h_row in hedge_cands.iterrows():
             for _, m_row in g_sorted.iterrows():
                 if m_row["exch"] == h_row["exch"]:
+                    continue
+                if not is_valid_price_aligned_pair(m_row["mid_p50"], h_row["mid_p50"]):
                     continue
                 if m_row["spread_p50_bps"] - h_row["spread_p50_bps"] >= 1.5:
                     cand_pairs.append((sym, m_row["exch"], h_row["exch"], m_row["spread_p50_bps"], h_row["spread_p50_bps"]))

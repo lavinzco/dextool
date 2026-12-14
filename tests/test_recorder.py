@@ -16,10 +16,17 @@ from recorder.adapters.ondo import parse_ondo_book_msg
 from recorder.adapters.qfex import _parse_ts_ns as qfex_parse_ts_ns
 from recorder.adapters.qfex import stream_qfex
 from recorder.adapters.risex import _parse_ts_ns as risex_parse_ts_ns
-from recorder.adapters.risex import extract_market_id
+from recorder.adapters.risex import extract_market_id, extract_risex_funding_stats
 from recorder.core import make_book_row, to_float, to_ns
 from recorder.discovery import compute_overlaps, discover_once
 from recorder.normalize import norm_base
+from recorder.scoring import (
+    PRIORITY_CARRY_PAIRS,
+    compute_bbo_cost_and_basis,
+    count_sign_flips,
+    is_valid_price_aligned_pair,
+    score_funding_carry_window,
+)
 from recorder.writer import PartitionedParquetWriter
 
 
@@ -244,6 +251,24 @@ class TestAdapterParsers(unittest.TestCase):
         self.assertEqual(qfex_parse_ts_ns(1700000000), 1700000000_000_000_000)
         self.assertEqual(qfex_parse_ts_ns(1780410803123456), 1780410803123456_000)
 
+        # RISEx 实测 predicted_funding_rate="0"，必须读取 current_funding_rate
+        raw_mkt = {
+            "market_id": "1",
+            "mark_price": "46919.53",
+            "index_price": "46925.71",
+            "open_interest": "132.58",
+            "funding_interval": "3600000000000",
+            "next_funding_time": "1797249600000000000",
+            "predicted_funding_rate": "0",
+            "current_funding_rate": "0.000009302089232952",
+        }
+        ev, fr, iv_h = extract_risex_funding_stats(raw_mkt, "BTC", local_ts_ns=123456)
+        self.assertAlmostEqual(fr, 0.000009302089232952)
+        self.assertEqual(iv_h, 1)
+        self.assertAlmostEqual(ev["current_funding_rate"], 0.000009302089232952)
+        self.assertAlmostEqual(ev["open_interest"], 132.58)
+        self.assertEqual(ev["funding_timestamp_ns"], 1797249600000000000)
+
     def test_qfex_reconnect_resets_stale_single_side_book(self):
         stop_event = asyncio.Event()
         emitted_books: list[dict] = []
@@ -452,6 +477,47 @@ class TestUnifiedRecorderAndAnalysis(unittest.TestCase):
         self.assertEqual(legacy["venue"], "venue")
         self.assertEqual(canonical_symbol("TSLA-USD.P"), "TSLA")
         self.assertEqual(canonical_symbol("NZDUSD"), "NZDUSD")
+
+
+class TestCarryScoringAndCrossCurrencyGuard(unittest.TestCase):
+    def test_cross_currency_1pct_guard_blocks_qfex_asia_equities(self):
+        # qfex 本币计价 vs USD 计价必须被硬拦截
+        self.assertFalse(is_valid_price_aligned_pair(1_244_774.0, 955.0))   # SKHYNIX KRW vs USD
+        self.assertFalse(is_valid_price_aligned_pair(184_455.0, 139.0))     # SAMSUNG KRW vs USD
+        self.assertFalse(is_valid_price_aligned_pair(40.5, 6.14))           # CXMT CNH vs USD
+        self.assertFalse(is_valid_price_aligned_pair(None, 100.0))
+        self.assertFalse(is_valid_price_aligned_pair(0.0, 100.0))
+        # 同币种且偏离 < 1% 放行
+        self.assertTrue(is_valid_price_aligned_pair(6000.0, 6002.0))
+        self.assertFalse(is_valid_price_aligned_pair(6000.0, 6070.0))
+
+    def test_bbo_cost_and_basis_uses_orderbook_only(self):
+        res = compute_bbo_cost_and_basis(
+            short_bid1=6000.5, short_ask1=6001.1,
+            long_bid1=6000.0, long_ask1=6000.6,
+        )
+        self.assertAlmostEqual(res["short_spread_bps"], (0.6 / 6000.8) * 10_000.0, places=3)
+        self.assertAlmostEqual(res["long_spread_bps"], (0.6 / 6000.3) * 10_000.0, places=3)
+        self.assertGreater(res["bbo_mid_diff_bps"], 0.0)
+        with self.assertRaises(ValueError):
+            compute_bbo_cost_and_basis(100.0, 99.0, 100.0, 101.0)
+
+    def test_rolling_sustainability_scorer_beats_transient_spike(self):
+        # 稳态 0-flip 低点差标的（如 US500 bulk/qfex vs derive_perp，约 60% APR，1.1 bps 双边点差）
+        steady_rates = [0.00007] * 12
+        steady = score_funding_carry_window(steady_rates, rt_spread_bps=1.1)
+
+        # 瞬时脉冲 + 频繁翻转 + 高点差标的（如 popdex 2-4h 冲高后回落翻转，20 bps 点差）
+        spiky_rates = [0.00001, -0.00002, 0.00001, -0.00003, 0.00002, -0.00001, 0.0, -0.00001, 0.00002, 0.0004, 0.0005, 0.0006]
+        spiky = score_funding_carry_window(spiky_rates, rt_spread_bps=20.0)
+
+        self.assertTrue(steady["is_zero_flip"])
+        self.assertTrue(steady["low_spread"])
+        self.assertEqual(count_sign_flips(steady_rates), 0)
+        self.assertGreater(spiky["flip_count_12h"], 2)
+        self.assertLess(spiky["flip_penalty"], 0.5)
+        self.assertGreater(steady["carry_score"], spiky["carry_score"])
+        self.assertGreaterEqual(len(PRIORITY_CARRY_PAIRS), 6)
 
 
 if __name__ == "__main__":

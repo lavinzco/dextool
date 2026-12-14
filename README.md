@@ -35,7 +35,9 @@
 | **`arcus`** | Arcus | Perp DEX（加密 & RWA） | WS 订单簿 | WS / REST | 1 小时小数费率 |
 | **`txflow`** | TxFlow | Perp DEX（L1） | WS `/api-ws` `l2Book` | WS `activeAssetCtx` | `perpMeta` 发现，10s 心跳；分析前核对费率量纲 |
 | **`popdex`** | PopDEX | Perp DEX（加密 & RWA） | REST `orderbook` | REST `tickers` (`limit=100`) | 13 位毫秒时间戳 |
-| **`qfex`** | QFEX | Perp DEX（24/7 RWA） | WS `level2` (`mds.qfex.com`) | WS `funding` / `market_stats` | 东京同区撮合，盘外时段资金费为 `0` |
+| **`qfex`** | QFEX | Perp DEX（24/7 RWA） | WS `level2` (`mds.qfex.com`) | WS `funding` / `market_stats` | 东京同区撮合；注意亚洲股（`SKHYNIX`/`SAMSUNG`/`CXMT`）为本币计价 |
+| **`derive_perp`** | Derive v3 | Perp DEX（加密 & 指数） | WS `orderbook.*.1.10` | WS `ticker_slim.*.1000` | 1 小时小数费率；`US500`/`US100`/`ANT` 首批核心套利腿 |
+| **`risex`** | RISEx | Perp DEX（RISE Chain） | WS 本地增量簿 (`orderbook`) | REST `/v1/markets` `current_funding_rate` | `predicted_funding_rate` 恒为 `0`，真实 1h 小数费率在 `current_funding_rate` |
 
 ---
 
@@ -184,8 +186,12 @@ chmod +x /home/ubuntu/dextool/scripts/daily_maintenance.sh
    * `binance_usdm` 为**每 8 小时小数**，折算每小时费率需除以 `8`。
    * `ondo` 部分 `stats` 行不含有效费率，聚合前必须过滤 `IS NOT NULL`。
    * `downsample_1m.py` 已内置上述换算逻辑。
-2. **合约规格/估值基准差异**：
+2. **合约规格/估值基准与跨币种计价错配护栏**：
    * `QNT`（`arcus` vs `lighter`）与 `OPENAI`（`lighter` vs `ondo`）存在合约乘数或估值基准差异，跨所价差分析时必须剔除。
    * `GOOG`（如 QFEX）与 `GOOGL`（如 Entropy/Arcus）为不同类别股票，禁止静默合并。
-3. **严格防前视与空窗隔离**：
+   * `qfex` 亚洲股票永续（`SKHYNIX` KRW、`SAMSUNG` KRW、`CXMT` CNH）为**本币计价**，在未接入实时 FX 汇率与 Quanto 换算前，必须维持 `abs(mid_A / mid_B - 1) < 1%` 硬性过滤自动拦截。
+3. **资金费率评分与基差口径（2026-12-13 补丁）**：
+   * 严禁按 1h 瞬时 APR 选币（防 `popdex` 等 2–4h 脉冲费率诱骗）；必须使用 **6h–12h 滚动 P25 / 中位数净 APR** 排序，对近 12h 翻转次数 `flip_count > 2` 施加惩罚，优先 `0-flip` + 低双边盘口点差（`< 8 bps`）标的（如 `US500`/`US100` vs `derive_perp`、`ANT` vs `bulk`）。
+   * **基差计算禁令**：判断建仓/平仓价差成本与跨所价差偏离时，**必须直接读取双边实时盘口 `bid1 / ask1`**，严禁用 `stats` 中的 `mark_px - index_px` 替代。
+4. **严格防前视与空窗隔离**：
    * 所有时间序列分析仅使用已到达的因果历史数据；WS 断流超过 `1.5s` 的区段及其前后 `5s` 缓冲区在 Lead-Lag 计算中会被自动屏蔽，绝不跨窗前向填充。
