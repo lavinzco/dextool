@@ -1,4 +1,4 @@
-"""多所公开行情并发录制主入口（全 13 所统一接入 PartitionedParquetWriter；纯只读，不下单）。"""
+"""多所公开行情并发录制主入口（全 14 所统一接入 PartitionedParquetWriter；纯只读，不下单）。"""
 from __future__ import annotations
 
 import argparse
@@ -34,16 +34,14 @@ from recorder.adapters.qfex import stream_qfex
 from recorder.adapters.risex import EXCH as RISEX_EXCH
 from recorder.adapters.risex import discover_symbols as discover_risex
 from recorder.adapters.risex import stream_risex
-from recorder.adapters.txflow import EXCH as TXFLOW_EXCH
-from recorder.adapters.txflow import discover_symbols as discover_txflow
-from recorder.adapters.txflow import stream_txflow
+from recorder.adapters.snapshots import AftermathAdapter, BulletAdapter
 from recorder.core import DATA_DIR, FLUSH_INTERVAL
 from recorder.discovery import discover_once, discovery_loop
 from recorder.writer import PartitionedParquetWriter
 
 
 def build_adapters(selected_venues: list[str] | None = None) -> list[BaseAdapter]:
-    """构造全部 13 家交易所统一 Adapter 列表，可选按 exch 名称过滤。"""
+    """构造全部 14 家交易所统一 Adapter 列表，可选按 exch 名称过滤。"""
     all_adapters: list[BaseAdapter] = [
         EntropyAdapter(),
         LighterAdapter(),
@@ -55,7 +53,8 @@ def build_adapters(selected_venues: list[str] | None = None) -> list[BaseAdapter
         FunctionAdapter(HL_EXCH, discover_hyperliquid, stream_hyperliquid),
         FunctionAdapter(POPDEX_EXCH, discover_popdex, stream_popdex),
         FunctionAdapter(QFEX_EXCH, discover_qfex, stream_qfex),
-        FunctionAdapter(TXFLOW_EXCH, discover_txflow, stream_txflow),
+        AftermathAdapter(),
+        BulletAdapter(),
         FunctionAdapter(DERIVE_EXCH, discover_derive, stream_derive_perp),
         FunctionAdapter(RISEX_EXCH, discover_risex, stream_risex),
     ]
@@ -114,7 +113,7 @@ async def main(data_dir: Path = DATA_DIR, selected_venues: list[str] | None = No
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="dextool 多所公开行情并发录制器")
     p.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Parquet 落盘根目录（默认 ./data）")
-    p.add_argument("--venues", nargs="*", default=None, help="可选：仅录制指定 exch 列表（默认全部 13 所）")
+    p.add_argument("--venues", nargs="*", default=None, help="可选：仅录制指定 exch 列表（默认全部 14 所）")
     return p.parse_args()
 
 

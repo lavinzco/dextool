@@ -2,7 +2,7 @@
 
 **多所 Perp DEX & CEX 公开行情并发录制与跨所套利研究工具**
 
-`dextool` 是一个面向轻量级 VPS 设计的**纯只读（Read-Only）**高频行情采集与离线量化分析套件。它支持同时录制 **11 家主流 CEX 与 Perp DEX** 的双时间戳前 5 档订单簿（L2 Orderbook）与资金费率/标记价（Stats），并内置基于 PyArrow 与 DuckDB 的低内存流式分析管线，用于挖掘**跨所 Lead-Lag 延迟套利**、**Maker+Taker 做市搬砖**及**跨所资金费率 Carry** 机会。
+`dextool` 是一个面向轻量级 VPS 设计的**纯只读（Read-Only）**高频行情采集与离线量化分析套件。它支持同时录制 **14 家主流 CEX 与 Perp DEX** 的双时间戳前 5 档订单簿（L2 Orderbook）与资金费率/标记价（Stats），并内置基于 PyArrow 与 DuckDB 的低内存流式分析管线，用于挖掘**跨所 Lead-Lag 延迟套利**、**Maker+Taker 做市搬砖**及**跨所资金费率 Carry** 机会。
 
 > **安全声明**：本仓库仅连接各交易所公开行情接口，**不包含任何私钥管理、签名或实盘下单功能**。
 
@@ -10,7 +10,7 @@
 
 ## 核心特性
 
-*   **11 所全覆盖与自动重叠发现**：自动扫描各所可交易永续/现货市场，按基础标的归一化后仅订阅多所重叠标的，避免长尾孤立合约浪费带宽与磁盘。
+*   **14 所全覆盖与自动重叠发现**：自动扫描各所可交易永续/现货市场，按基础标的归一化后仅订阅多所重叠标的，避免长尾孤立合约浪费带宽与磁盘。
 *   **双时间戳数据契约**：每条盘口与统计快照同时记录本机接收墙钟（`local_ts_ns`）与交易所时间戳（`exch_ts_ns`，缺失时严格置空不伪造），精准还原实盘机器人所见的真实网络延迟。
 *   **VPS 友好的低资源落盘**：
     *   **Change-Only 盘口去重**：前 5 档价格与挂单量未变化时自动跳过写入（每 30 秒保留 1 条心跳防断流误判），削减 70%+ 冗余写入。
@@ -21,7 +21,7 @@
 
 ---
 
-## 支持交易所一览（11 所）
+## 支持交易所一览（14 所）
 
 | 内部 `exch` 标识 | 交易所 | 角色 / 类型 | 盘口数据源 (`book`) | 资金费数据源 (`stats`) | 备注与口径说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -33,7 +33,8 @@
 | **`ondo`** | Ondo Perps | Perp DEX（美股 RWA） | WS 订单簿 | WS / REST | 部分记录缺失资金费率，分析需过滤空值 |
 | **`bulk`** | BULK | Perp DEX（加密 & TradFi） | WS 订单簿 | WS / REST | 点差最紧、前 5 档深度最厚 |
 | **`arcus`** | Arcus | Perp DEX（加密 & RWA） | WS 订单簿 | WS / REST | 1 小时小数费率 |
-| **`txflow`** | TxFlow | Perp DEX（L1） | WS `/api-ws` `l2Book` | WS `activeAssetCtx` | `perpMeta` 发现，10s 心跳；分析前核对费率量纲 |
+| **`aftermath`** | [Aftermath](https://aftermath.finance/perpetuals/BTC-USDC) | USDC 永续 | REST `markets/orderbooks` | REST `markets` | 无快照时间戳，缺失标记价时置空 |
+| **`bullet`** | [Bullet](https://app.bullet.xyz/trade?r=TRIA) | 永续 | REST `depth` | REST `premiumIndex` | 预估费率与上一期费率分别记录 |
 | **`popdex`** | PopDEX | Perp DEX（加密 & RWA） | REST `orderbook` | REST `tickers` (`limit=100`) | 13 位毫秒时间戳 |
 | **`qfex`** | QFEX | Perp DEX（24/7 RWA） | WS `level2` (`mds.qfex.com`) | WS `funding` / `market_stats` | 东京同区撮合；注意亚洲股（`SKHYNIX`/`SAMSUNG`/`CXMT`）为本币计价 |
 | **`derive_perp`** | Derive v3 | Perp DEX（加密 & 指数） | WS `orderbook.*.1.10` | WS `ticker_slim.*.1000` | 1 小时小数费率；`US500`/`US100`/`ANT` 首批核心套利腿 |
@@ -59,7 +60,7 @@ dextool/
 │   ├── discovery.py              # 跨所标的发现与重叠过滤
 │   ├── normalize.py              # 标的符号归一化
 │   ├── writer.py                 # Change-Only 去重 + ZSTD 分区 Parquet 写入器
-│   └── adapters/                 # 11 家交易所独立适配器
+│   └── adapters/                 # 14 家交易所独立适配器
 │       ├── base.py
 │       ├── binance_usdm.py
 │       ├── coinbase.py
@@ -69,7 +70,7 @@ dextool/
 │       ├── ondo.py
 │       ├── bulk.py
 │       ├── arcus.py
-│       ├── txflow.py
+│       ├── snapshots.py              # Aftermath / Bullet
 │       ├── popdex.py
 │       └── qfex.py
 └── tests/

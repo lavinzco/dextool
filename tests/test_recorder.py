@@ -405,7 +405,7 @@ class TestPartitionedParquetWriter(unittest.TestCase):
 
 
 class TestUnifiedRecorderAndAnalysis(unittest.TestCase):
-    def test_build_adapters_registers_all_13_venues(self):
+    def test_build_adapters_registers_all_14_venues(self):
         adapters = build_adapters()
         exchs = {a.exch for a in adapters}
         self.assertEqual(
@@ -421,7 +421,8 @@ class TestUnifiedRecorderAndAnalysis(unittest.TestCase):
                 "hyperliquid",
                 "popdex",
                 "qfex",
-                "txflow",
+                "aftermath",
+                "bullet",
                 "derive_perp",
                 "risex",
             },
