@@ -1,0 +1,12 @@
+{
+  "book_gb": 120,
+  "stats_gb": 15,
+  "rollup_gb": 15,
+  "book_days": 7,
+  "stats_days": 90,
+  "warning_gb": 50,
+  "cleanup_gb": 35,
+  "pause_book_gb": 20,
+  "pause_all_gb": 10,
+  "check_seconds": 60
+}

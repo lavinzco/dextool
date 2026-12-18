@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import signal
 from pathlib import Path
@@ -37,6 +38,7 @@ from recorder.adapters.risex import stream_risex
 from recorder.adapters.snapshots import AftermathAdapter, BulletAdapter
 from recorder.core import DATA_DIR, FLUSH_INTERVAL
 from recorder.discovery import discover_once, discovery_loop
+from recorder.storage import Policy, StorageGuard
 from recorder.writer import PartitionedParquetWriter
 
 
@@ -69,13 +71,16 @@ def build_adapters(selected_venues: list[str] | None = None) -> list[BaseAdapter
     return [a for a in all_adapters if a.exch in wanted]
 
 
-async def main(data_dir: Path = DATA_DIR, selected_venues: list[str] | None = None) -> None:
+async def main(data_dir: Path = DATA_DIR, selected_venues: list[str] | None = None,
+               policy: Policy = Policy()) -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     data_dir.mkdir(parents=True, exist_ok=True)
-    writer = PartitionedParquetWriter(base_dir=data_dir, flush_interval_s=float(FLUSH_INTERVAL))
+    guard = StorageGuard(data_dir, policy)
+    writer = PartitionedParquetWriter(base_dir=data_dir, flush_interval_s=float(FLUSH_INTERVAL), guard=guard)
+    logging.info("磁盘剩余 %.2f GB，自动清理策略 %s", guard.free, policy)
     adapters = build_adapters(selected_venues)
     for adapter in adapters:
         adapter.set_sinks(writer.add_book, writer.add_stats)
@@ -99,19 +104,25 @@ async def main(data_dir: Path = DATA_DIR, selected_venues: list[str] | None = No
 
     tasks = [asyncio.create_task(a.run(stop_event)) for a in adapters]
     tasks.append(asyncio.create_task(discovery_loop(adapters, stop_event, prev_catalogs=catalog_cache)))
-    tasks.append(asyncio.create_task(writer.flush_loop(stop_event)))
+    flush = asyncio.create_task(writer.flush_loop(stop_event))
+    maintenance = asyncio.create_task(guard.run(stop_event))
 
     await stop_event.wait()
     print("[Shutdown] 收到退出信号，停止协程并强制刷盘...")
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    await flush
     await writer.flush_all_async()
+    await maintenance
+    if writer._book_buf or writer._stats_buf:
+        logging.error("退出时仍有未写入数据 book=%d stats=%d", len(writer._book_buf), len(writer._stats_buf))
     print(f"[Shutdown] 完成（累计去重跳过 book={writer.dropped_dup_books}）。")
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="dextool 多所公开行情并发录制器")
+    p.add_argument("--storage-config", type=Path, help="磁盘策略 JSON，可只写需要覆盖的字段")
     p.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Parquet 落盘根目录（默认 ./data）")
     p.add_argument("--venues", nargs="*", default=None, help="可选：仅录制指定 exch 列表（默认全部 14 所）")
     return p.parse_args()
@@ -119,4 +130,5 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     cli_args = parse_args()
-    asyncio.run(main(data_dir=cli_args.data_dir, selected_venues=cli_args.venues))
+    config = json.loads(cli_args.storage_config.read_text(encoding="utf-8-sig")) if cli_args.storage_config else {}
+    asyncio.run(main(cli_args.data_dir, cli_args.venues, Policy(**config)))

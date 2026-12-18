@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from recorder.core import DEPTH_LEVELS, to_float
+from recorder.storage import StorageGuard
 
 try:
     import pyarrow as pa
@@ -104,12 +105,16 @@ class PartitionedParquetWriter:
         max_buffer_rows: int = 50_000,
         heartbeat_keep_s: float = 30.0,
         zstd_level: int = 3,
+        guard: StorageGuard | None = None,
     ) -> None:
         self.base_dir = Path(base_dir)
         self.flush_interval_s = flush_interval_s
         self.max_buffer_rows = max_buffer_rows
         self.heartbeat_keep_ns = int(heartbeat_keep_s * 1_000_000_000)
         self.zstd_level = zstd_level
+        self.guard = guard
+        self.skipped = {"book": 0, "stats": 0}
+        self._last_stats: dict[tuple[str, str], tuple[tuple, int]] = {}
 
         self._book_buf: deque[dict[str, Any]] = deque()
         self._stats_buf: deque[dict[str, Any]] = deque()
@@ -124,8 +129,21 @@ class PartitionedParquetWriter:
         self._last_bbo_state: dict[tuple[str, str], tuple[tuple, tuple, int]] = {}
         self.dropped_dup_books = 0
 
+    def _accept(self, table: str, size: int) -> bool:
+        if size >= self.max_buffer_rows * 2 or (self.guard and not self.guard.allowed(table)):
+            self.skipped[table] += 1
+            if self.skipped[table] == 1:
+                log.warning("%s 暂停接收，磁盘空间不足或缓存已满", table)
+            return False
+        if self.skipped[table]:
+            log.warning("%s 恢复接收，期间丢弃 %d 条", table, self.skipped[table])
+            self.skipped[table] = 0
+        return True
+
     def add_book(self, event: dict[str, Any]) -> None:
         """非阻塞接收 book 事件（兼容嵌套与扁平格式），仅在盘口变化或超过心跳间隔时入队。"""
+        if not self._accept("book", len(self._book_buf)):
+            return
         exch = str(event["exch"])
         sym = str(event["symbol"])
         ts_ns = int(event["local_ts_ns"])
@@ -137,7 +155,7 @@ class PartitionedParquetWriter:
         prev = self._last_bbo_state.get(key)
         if prev is not None:
             prev_bids, prev_asks, prev_ts = prev
-            if bids == prev_bids and asks == prev_asks and (ts_ns - prev_ts) < self.heartbeat_keep_ns:
+            if bids == prev_bids and asks == prev_asks and 0 <= ts_ns - prev_ts < self.heartbeat_keep_ns:
                 self.dropped_dup_books += 1
                 return
 
@@ -162,6 +180,8 @@ class PartitionedParquetWriter:
 
     def add_stats(self, event: dict[str, Any]) -> None:
         """非阻塞接收 stats 事件（资金费率/标记价），严格保留 0.0。"""
+        if not self._accept("stats", len(self._stats_buf)):
+            return
         exch = str(event["exch"])
         default_iv = 8 if exch == "binance_usdm" else 1
         row = {
@@ -177,6 +197,12 @@ class PartitionedParquetWriter:
             "open_interest": to_float(event.get("open_interest")),
             "funding_interval_h": int(event.get("funding_interval_h") or default_iv),
         }
+        key = (exch, row["symbol"])
+        values = tuple(v for k, v in row.items() if k not in ("local_ts_ns", "exch_ts_ns"))
+        previous = self._last_stats.get(key)
+        if previous and previous[0] == values and 0 <= row["local_ts_ns"] - previous[1] < self.heartbeat_keep_ns:
+            return
+        self._last_stats[key] = (values, row["local_ts_ns"])
         self._stats_buf.append(row)
         if len(self._stats_buf) >= self.max_buffer_rows:
             self._flush_needed.set()
@@ -220,7 +246,7 @@ class PartitionedParquetWriter:
 
     def _flush_deque_sync(self, buf: deque[dict[str, Any]], table_name: str, schema: Any) -> int:
         n = len(buf)
-        if n == 0:
+        if n == 0 or (self.guard and not self.guard.allowed(table_name)):
             return 0
         batch = list(itertools.islice(buf, n))
         try:
@@ -241,7 +267,7 @@ class PartitionedParquetWriter:
     ) -> int:
         async with lock:
             n = len(buf)
-            if n == 0:
+            if n == 0 or (self.guard and not self.guard.allowed(table_name)):
                 return 0
             batch = list(itertools.islice(buf, n))
             try:
@@ -275,6 +301,8 @@ class PartitionedParquetWriter:
         return n
 
     async def flush_all_async(self) -> None:
+        if self.guard:
+            await asyncio.to_thread(self.guard.refresh)
         await self.flush_book_async()
         await self.flush_stats_async()
 

@@ -1,4 +1,4 @@
-"""使用 DuckDB 磁盘直查，将高频 book/stats 降采样为 1 分钟特征表（峰值 RAM <= 512MB）。"""
+"""使用 DuckDB 磁盘直查，将高频 book/stats 降采样为 1 分钟特征表（DuckDB 内存配置 512MB）。"""
 from __future__ import annotations
 
 import argparse
@@ -28,13 +28,21 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     suffix = f"_{args.date}" if args.date else ""
 
-    con = duckdb.connect()
-    con.execute("SET memory_limit='512MB';")
-    con.execute("SET threads=2;")
+    for table, name in (("book", "features"), ("stats", "funding")):
+        pattern = _glob_for(args.data_dir, table, args.date)
+        if pattern:
+            path = out_dir / f"{name}_1m{suffix}.parquet"
+            with duckdb.connect() as con:
+                aggregate(con, table, pattern, path)
+            print(f"[OK] {path}")
 
-    book_glob = _glob_for(args.data_dir, "book", args.date)
-    if book_glob:
-        feat_out = out_dir / f"features_1m{suffix}.parquet"
+
+def aggregate(con, table: str, sources: str | list[str], path: Path) -> None:
+    con.execute("SET memory_limit='512MB'")
+    con.execute("SET threads=2")
+    con.execute("SET max_temp_directory_size='2GB'")
+    output = str(path).replace("'", "''")
+    if table == "book":
         con.execute(f"""
             COPY (
                 SELECT
@@ -53,16 +61,12 @@ def main() -> None:
                         COALESCE(ask3_p * ask3_q, 0) + COALESCE(ask4_p * ask4_q, 0) + COALESCE(ask5_p * ask5_q, 0)
                     ) AS ask_depth5_usd_p50,
                     LAST((bid1_p + ask1_p) * 0.5 ORDER BY local_ts_ns) AS mid_px_last
-                FROM read_parquet('{book_glob}')
+                FROM read_parquet($sources)
                 WHERE ask1_p > bid1_p AND bid1_p > 0
                 GROUP BY 1, 2, 3
-            ) TO '{feat_out}' (FORMAT PARQUET, COMPRESSION ZSTD);
-        """)
-        print(f"[OK] 生成盘口 1m 特征表: {feat_out}")
-
-    stats_glob = _glob_for(args.data_dir, "stats", args.date)
-    if stats_glob:
-        fund_out = out_dir / f"funding_1m{suffix}.parquet"
+            ) TO '{output}' (FORMAT PARQUET, COMPRESSION ZSTD);
+        """, {"sources": sources})
+    else:
         con.execute(f"""
             COPY (
                 SELECT
@@ -86,12 +90,10 @@ def main() -> None:
                             ELSE current_funding_rate
                         END
                     ) * 24.0 * 365.0 * 100.0 AS apr_pct
-                FROM read_parquet('{stats_glob}')
-                WHERE current_funding_rate IS NOT NULL
+                FROM read_parquet($sources)
                 GROUP BY 1, 2, 3
-            ) TO '{fund_out}' (FORMAT PARQUET, COMPRESSION ZSTD);
-        """)
-        print(f"[OK] 生成资金费 1m 汇总表: {fund_out}")
+            ) TO '{output}' (FORMAT PARQUET, COMPRESSION ZSTD);
+        """, {"sources": sources})
 
 
 if __name__ == "__main__":

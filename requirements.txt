@@ -3,3 +3,4 @@ orjson
 websockets
 pandas
 pyarrow
+duckdb>=1.2
